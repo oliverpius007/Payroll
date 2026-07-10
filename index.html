@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<title>Sterling Co. Kenya Payroll</title>
+
+<link rel="manifest" href="manifest.json" />
+<meta name="theme-color" content="#0F2A44" />
+<link rel="icon" href="icon-192.png" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Payroll" />
+<meta name="mobile-web-app-capable" content="yes" />
+
+<script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { -webkit-tap-highlight-color: transparent; }
+  input[type="date"]::-webkit-calendar-picker-indicator { opacity: 0.6; }
+  ::-webkit-scrollbar { height: 6px; width: 6px; }
+  ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useMemo, useEffect } = React;
+
+// ---------------------------------------------------------------------------
+// KENYA STATUTORY CONSTANTS (2026)
+// ---------------------------------------------------------------------------
+const RATES = {
+  NSSF_LEL: 9000, NSSF_UEL: 108000, NSSF_RATE: 0.06,
+  SHIF_RATE: 0.0275, SHIF_MIN: 300,
+  AHL_RATE: 0.015, NITA: 50,
+  PERSONAL_RELIEF: 2400, FULL_MONTH_DAYS: 30,
+  LEAVE_PER_MONTH: 1.75, LEAVE_CAP: 21,
+};
+const MONTH_FULL = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+const YEAR = 2026;
+
+function daysInMonth(m) { return new Date(YEAR, m + 1, 0).getDate(); }
+function calcNSSF(gross) {
+  const t1 = Math.min(gross, RATES.NSSF_LEL) * RATES.NSSF_RATE;
+  const t2 = Math.max(0, Math.min(gross, RATES.NSSF_UEL) - RATES.NSSF_LEL) * RATES.NSSF_RATE;
+  return { t1, t2, total: t1 + t2 };
+}
+function calcSHIF(g) { return Math.max(RATES.SHIF_MIN, g * RATES.SHIF_RATE); }
+function calcAHL(g) { return g * RATES.AHL_RATE; }
+function calcPAYEGross(taxable) {
+  const bands = [[24000,0.10],[8333,0.25],[467667,0.30],[300000,0.325],[Infinity,0.35]];
+  let remaining = taxable, tax = 0;
+  for (const [width, rate] of bands) {
+    const chunk = Math.min(remaining, width);
+    if (chunk <= 0) break;
+    tax += chunk * rate; remaining -= chunk;
+  }
+  return tax;
+}
+function calcPAYE(taxable) { return Math.max(0, calcPAYEGross(taxable) - RATES.PERSONAL_RELIEF); }
+
+function activeDaysThisMonth(emp, monthIdx) {
+  if (!emp.dateJoined) return 0;
+  const joined = new Date(emp.dateJoined);
+  const left = emp.dateLeft ? new Date(emp.dateLeft) : null;
+  const monthStart = new Date(YEAR, monthIdx, 1);
+  const monthEnd = new Date(YEAR, monthIdx, daysInMonth(monthIdx));
+  if (joined > monthEnd) return 0;
+  if (left && left < monthStart) return 0;
+  const effStart = joined > monthStart ? joined : monthStart;
+  const effEnd = left && left < monthEnd ? left : monthEnd;
+  const daysEmployed = Math.round((effEnd - effStart) / 86400000) + 1;
+  return (daysEmployed / daysInMonth(monthIdx)) * RATES.FULL_MONTH_DAYS;
+}
+function isNotJoinedYet(emp) { if (!emp.dateJoined) return true; return new Date() < new Date(emp.dateJoined); }
+function hasLeftCompany(emp) { if (!emp.dateLeft) return false; return new Date() > new Date(emp.dateLeft); }
+
+function computeMonthPayroll(emp, monthIdx, monthData) {
+  const fullWD = RATES.FULL_MONTH_DAYS;
+  const activeWD = activeDaysThisMonth(emp, monthIdx);
+  if (activeWD === 0) return null;
+  const absentDays = monthData?.absentDays || 0;
+  const allowances = monthData?.allowances || 0;
+  const advance = monthData?.advance || 0;
+  const otherDed = monthData?.otherDed || 0;
+  const daysAbsentTotal = (fullWD - activeWD) + absentDays;
+  const gross = (emp.basic / fullWD) * (fullWD - daysAbsentTotal) + allowances;
+  const nssf = calcNSSF(gross);
+  const shif = calcSHIF(gross);
+  const ahl = calcAHL(gross);
+  const taxable = gross - nssf.total - shif - ahl;
+  const paye = calcPAYE(taxable);
+  const totalDed = nssf.total + shif + ahl + paye + advance + otherDed;
+  const net = gross - totalDed;
+  return { fullWD, activeWD, absentDays, allowances, gross, nssf, shif, ahl, taxable, paye, advance, otherDed, totalDed, net, thirdRuleOk: net >= emp.basic / 3 };
+}
+
+function monthsActiveToDate(emp) {
+  if (!emp.dateJoined) return 0;
+  const joined = new Date(emp.dateJoined);
+  const end = emp.dateLeft && new Date(emp.dateLeft) < new Date() ? new Date(emp.dateLeft) : new Date();
+  if (joined > end) return 0;
+  let months = (end.getFullYear() - joined.getFullYear()) * 12 + (end.getMonth() - joined.getMonth());
+  if (end.getDate() < joined.getDate()) months -= 1;
+  return Math.max(0, months);
+}
+
+function fmtKES(n) { if (n === null || n === undefined || isNaN(n)) return "-"; return "KES " + n.toLocaleString("en-KE", { maximumFractionDigits: 0 }); }
+function fmtDate(d) { if (!d) return "-"; return new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }); }
+
+const seedEmployees = [
+  { id: 1, name: "Amina Wanjiru", payrollNo: "STC-001", pin: "A001122334B", designation: "Operations Lead", basic: 80000, dateJoined: "2026-01-01", dateLeft: "" },
+  { id: 2, name: "Brian Otieno", payrollNo: "STC-002", pin: "A002233445C", designation: "Field Engineer", basic: 45000, dateJoined: "2026-01-01", dateLeft: "" },
+  { id: 3, name: "Grace Mutua", payrollNo: "STC-003", pin: "A003344556D", designation: "Finance Officer", basic: 150000, dateJoined: "2026-01-01", dateLeft: "" },
+];
+
+function loadState(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (e) { return fallback; }
+}
+
+function Icon({ path, className }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+      <path d={path} />
+    </svg>
+  );
+}
+const ICONS = {
+  users: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M23 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
+  calendar: "M8 2v4 M16 2v4 M3 10h18 M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+  calc: "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z M8 7h8 M8 11h.01 M12 11h.01 M16 11h.01 M8 15h.01 M12 15h.01 M16 15h.01",
+  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6",
+  exit: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5-5-5 M21 12H9",
+  plus: "M12 5v14 M5 12h14",
+  trash: "M3 6h18 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6 M10 11v6 M14 11v6",
+};
+
+function PayrollApp() {
+  const [employees, setEmployees] = useState(() => loadState("payroll_employees", seedEmployees));
+  const [monthData, setMonthData] = useState(() => loadState("payroll_monthdata", {}));
+  const [tab, setTab] = useState("employees");
+  const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
+  const [payslipEmpId, setPayslipEmpId] = useState(seedEmployees[0].id);
+  const [payslipMonth, setPayslipMonth] = useState(new Date().getMonth());
+  const [settlementEmpId, setSettlementEmpId] = useState(seedEmployees[0].id);
+  const [exitDate, setExitDate] = useState("");
+  const [advanceOut, setAdvanceOut] = useState(0);
+  const [otherOut, setOtherOut] = useState(0);
+
+  useEffect(() => { localStorage.setItem("payroll_employees", JSON.stringify(employees)); }, [employees]);
+  useEffect(() => { localStorage.setItem("payroll_monthdata", JSON.stringify(monthData)); }, [monthData]);
+
+  useEffect(() => {
+    if (employees.length && !employees.find(e => e.id === payslipEmpId)) setPayslipEmpId(employees[0].id);
+    if (employees.length && !employees.find(e => e.id === settlementEmpId)) setSettlementEmpId(employees[0].id);
+  }, [employees]);
+
+  const getMonthData = (empId, m) => monthData[`${empId}-${m}`] || { absentDays: 0, leaveDays: 0, allowances: 0, advance: 0, otherDed: 0 };
+  const setMonthField = (empId, m, field, value) => {
+    const key = `${empId}-${m}`;
+    setMonthData(prev => ({ ...prev, [key]: { ...getMonthData(empId, m), [field]: value } }));
+  };
+
+  const leaveTotals = (emp) => {
+    let taken = 0;
+    for (let m = 0; m < 12; m++) taken += getMonthData(emp.id, m).leaveDays || 0;
+    const monthsActive = monthsActiveToDate(emp);
+    const accrued = Math.min(RATES.LEAVE_CAP, monthsActive * RATES.LEAVE_PER_MONTH);
+    return { monthsActive, accrued, taken, balance: accrued - taken };
+  };
+
+  const addEmployee = () => {
+    const id = Math.max(0, ...employees.map(e => e.id)) + 1;
+    setEmployees([...employees, { id, name: "New Employee", payrollNo: `STC-${String(id).padStart(3,"0")}`, pin: "", designation: "", basic: 30000, dateJoined: new Date().toISOString().slice(0,10), dateLeft: "" }]);
+  };
+  const updateEmployee = (id, field, value) => setEmployees(employees.map(e => e.id === id ? { ...e, [field]: value } : e));
+  const removeEmployee = (id) => setEmployees(employees.filter(e => e.id !== id));
+
+  const monthRows = useMemo(() => employees.map(emp => ({ emp, payroll: computeMonthPayroll(emp, selectedMonth, getMonthData(emp.id, selectedMonth)) })), [employees, monthData, selectedMonth]);
+
+  const employerSummary = useMemo(() => {
+    let gross = 0, nssf = 0, ahl = 0, count = 0;
+    monthRows.forEach(({ payroll }) => { if (!payroll) return; gross += payroll.gross; nssf += payroll.nssf.total; ahl += payroll.ahl; count += 1; });
+    return { gross, nssf, ahl, nita: count * RATES.NITA, total: nssf + ahl + count * RATES.NITA };
+  }, [monthRows]);
+
+  const settlementEmp = employees.find(e => e.id === settlementEmpId);
+  const settlement = useMemo(() => {
+    if (!settlementEmp) return null;
+    const effExit = exitDate || settlementEmp.dateLeft;
+    if (!effExit) return null;
+    const ed = new Date(effExit);
+    const dim = daysInMonth(ed.getMonth());
+    const monthStart = new Date(YEAR, ed.getMonth(), 1);
+    const daysWorked = ((Math.round((ed - monthStart) / 86400000) + 1) / dim) * RATES.FULL_MONTH_DAYS;
+    const dailyRate = settlementEmp.basic / RATES.FULL_MONTH_DAYS;
+    const salaryForDaysWorked = dailyRate * daysWorked;
+    const { balance } = leaveTotals(settlementEmp);
+    const leavePayout = balance * dailyRate;
+    const grossFinal = salaryForDaysWorked + leavePayout;
+    const nssf = calcNSSF(grossFinal);
+    const shif = calcSHIF(grossFinal);
+    const ahl = calcAHL(grossFinal);
+    const taxable = grossFinal - nssf.total - shif - ahl;
+    const paye = calcPAYE(taxable);
+    const net = grossFinal - nssf.total - shif - ahl - paye - advanceOut - otherOut;
+    return { effExit, dailyRate, daysWorked, salaryForDaysWorked, leaveBalance: balance, leavePayout, grossFinal, nssf, shif, ahl, paye, net };
+  }, [settlementEmp, exitDate, advanceOut, otherOut, monthData]);
+
+  const NAV = [
+    { id: "employees", label: "Employees", icon: ICONS.users },
+    { id: "attendance", label: "Attendance", icon: ICONS.calendar },
+    { id: "payroll", label: "Payroll", icon: ICONS.calc },
+    { id: "payslip", label: "Payslip", icon: ICONS.file },
+    { id: "settlement", label: "Settlement", icon: ICONS.exit },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#F4F6F8] text-[#1a2332]">
+      <div className="bg-[#0F2A44] text-white sticky top-0 z-10">
+        <div className="max-w-6xl mx-auto px-4 md:px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded bg-[#C9A227] flex items-center justify-center font-bold text-[#0F2A44]">S</div>
+            <div>
+              <div className="font-semibold tracking-wide text-sm">STERLING CO. LTD</div>
+              <div className="text-[11px] text-white/60">Kenya Payroll — {YEAR}</div>
+            </div>
+          </div>
+        </div>
+        <div className="max-w-6xl mx-auto px-2 md:px-6 flex gap-0.5 overflow-x-auto">
+          {NAV.map(n => (
+            <button key={n.id} onClick={() => setTab(n.id)}
+              className={`flex items-center gap-1.5 px-3 py-3 text-xs md:text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${tab === n.id ? "border-[#C9A227] text-white" : "border-transparent text-white/60"}`}>
+              <Icon path={n.icon} className="w-4 h-4" /> {n.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="max-w-6xl mx-auto px-3 md:px-6 py-5">
+        {tab === "employees" && <EmployeesTab {...{ employees, updateEmployee, removeEmployee, addEmployee, leaveTotals }} />}
+        {tab === "attendance" && <AttendanceTab {...{ employees, selectedMonth, setSelectedMonth, getMonthData, setMonthField }} />}
+        {tab === "payroll" && <PayrollTab {...{ employees, selectedMonth, setSelectedMonth, monthRows, employerSummary }} />}
+        {tab === "payslip" && <PayslipTab {...{ employees, payslipEmpId, setPayslipEmpId, payslipMonth, setPayslipMonth, getMonthData }} />}
+        {tab === "settlement" && <SettlementTab {...{ employees, settlementEmpId, setSettlementEmpId, settlementEmp, exitDate, setExitDate, advanceOut, setAdvanceOut, otherOut, setOtherOut, settlement, leaveTotals }} />}
+      </div>
+      <div className="text-center text-[11px] text-black/30 pb-6">Data is stored locally on this device only.</div>
+    </div>
+  );
+}
+
+function Card({ title, subtitle, children, className = "" }) {
+  return (
+    <div className={`bg-white rounded-lg border border-black/5 shadow-sm ${className}`}>
+      {title && <div className="px-4 md:px-5 py-4 border-b border-black/5"><div className="font-semibold text-[#0F2A44]">{title}</div>{subtitle && <div className="text-xs text-black/50 mt-0.5">{subtitle}</div>}</div>}
+      <div className="p-4 md:p-5">{children}</div>
+    </div>
+  );
+}
+function Field({ label, children }) { return <label className="block"><span className="text-xs font-medium text-black/60 mb-1 block">{label}</span>{children}</label>; }
+const inputCls = "w-full px-3 py-2 border border-black/10 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-[#C9A227]/40 focus:border-[#C9A227]";
+
+function StatusBadge({ emp }) {
+  const nj = isNotJoinedYet(emp), left = hasLeftCompany(emp);
+  const label = nj ? "Not Joined Yet" : left ? "Left Company" : "Active";
+  const cls = nj ? "bg-amber-100 text-amber-800" : left ? "bg-red-100 text-red-800" : "bg-emerald-100 text-emerald-800";
+  return <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${cls}`}>{label}</span>;
+}
+
+function EmployeesTab({ employees, updateEmployee, removeEmployee, addEmployee, leaveTotals }) {
+  return (
+    <Card title="Master Employee List" subtitle="Name, PIN, dates and leave accrue automatically everywhere else in the app.">
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead><tr className="text-left text-xs uppercase tracking-wide text-black/40 border-b border-black/10">
+            <th className="py-2 pr-3">Name</th><th className="py-2 pr-3">Payroll No.</th><th className="py-2 pr-3">KRA PIN</th>
+            <th className="py-2 pr-3">Designation</th><th className="py-2 pr-3">Basic Salary</th><th className="py-2 pr-3">Date Joined</th>
+            <th className="py-2 pr-3">Date Left</th><th className="py-2 pr-3">Status</th><th className="py-2 pr-3">Leave Balance</th><th className="py-2 pr-3"></th>
+          </tr></thead>
+          <tbody>
+            {employees.map(emp => {
+              const lv = leaveTotals(emp);
+              return (
+                <tr key={emp.id} className="border-b border-black/5 align-middle">
+                  <td className="py-2 pr-3"><input className={inputCls} value={emp.name} onChange={e => updateEmployee(emp.id, "name", e.target.value)} /></td>
+                  <td className="py-2 pr-3"><input className={inputCls} value={emp.payrollNo} onChange={e => updateEmployee(emp.id, "payrollNo", e.target.value)} /></td>
+                  <td className="py-2 pr-3"><input className={inputCls} value={emp.pin} onChange={e => updateEmployee(emp.id, "pin", e.target.value)} /></td>
+                  <td className="py-2 pr-3"><input className={inputCls} value={emp.designation} onChange={e => updateEmployee(emp.id, "designation", e.target.value)} /></td>
+                  <td className="py-2 pr-3"><input type="number" className={inputCls} value={emp.basic} onChange={e => updateEmployee(emp.id, "basic", Number(e.target.value))} /></td>
+                  <td className="py-2 pr-3"><input type="date" className={inputCls} value={emp.dateJoined} onChange={e => updateEmployee(emp.id, "dateJoined", e.target.value)} /></td>
+                  <td className="py-2 pr-3"><input type="date" className={inputCls} value={emp.dateLeft} onChange={e => updateEmployee(emp.id, "dateLeft", e.target.value)} /></td>
+                  <td className="py-2 pr-3"><StatusBadge emp={emp} /></td>
+                  <td className="py-2 pr-3 tabular-nums">{lv.balance.toFixed(2)} days</td>
+                  <td className="py-2 pr-3"><button onClick={() => removeEmployee(emp.id)} className="text-black/30 hover:text-red-600"><Icon path={ICONS.trash} className="w-4 h-4" /></button></td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <button onClick={addEmployee} className="mt-4 flex items-center gap-1.5 text-sm font-medium text-[#0F2A44] hover:text-[#C9A227]"><Icon path={ICONS.plus} className="w-4 h-4" /> Add Employee</button>
+    </Card>
+  );
+}
+
+function MonthSelector({ selectedMonth, setSelectedMonth }) {
+  return <select value={selectedMonth} onChange={e => setSelectedMonth(Number(e.target.value))} className={inputCls + " w-40"}>{MONTH_FULL.map((m,i) => <option key={i} value={i}>{m} {YEAR}</option>)}</select>;
+}
+
+function AttendanceTab({ employees, selectedMonth, setSelectedMonth, getMonthData, setMonthField }) {
+  return (
+    <Card title="Monthly Attendance & Inputs" subtitle="Absent days (unpaid), leave days taken (paid), allowances, advance and other deductions.">
+      <div className="mb-4"><MonthSelector selectedMonth={selectedMonth} setSelectedMonth={setSelectedMonth} /></div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead><tr className="text-left text-xs uppercase tracking-wide text-black/40 border-b border-black/10">
+            <th className="py-2 pr-3">Employee</th><th className="py-2 pr-3">Active Days (of 30)</th><th className="py-2 pr-3">Absent</th>
+            <th className="py-2 pr-3">Leave Taken</th><th className="py-2 pr-3">Allowances</th><th className="py-2 pr-3">Advance</th><th className="py-2 pr-3">Other Ded.</th>
+          </tr></thead>
+          <tbody>
+            {employees.map(emp => {
+              const active = activeDaysThisMonth(emp, selectedMonth);
+              const md = getMonthData(emp.id, selectedMonth);
+              const disabled = active === 0;
+              return (
+                <tr key={emp.id} className="border-b border-black/5">
+                  <td className="py-2 pr-3 font-medium">{emp.name}{disabled && <span className="ml-2 text-[11px] text-black/40">(not employed)</span>}</td>
+                  <td className="py-2 pr-3 tabular-nums">{active.toFixed(1)}</td>
+                  <td className="py-2 pr-3"><input disabled={disabled} type="number" min="0" className={inputCls + " w-20"} value={md.absentDays} onChange={e => setMonthField(emp.id, selectedMonth, "absentDays", Number(e.target.value))} /></td>
+                  <td className="py-2 pr-3"><input disabled={disabled} type="number" min="0" className={inputCls + " w-20"} value={md.leaveDays} onChange={e => setMonthField(emp.id, selectedMonth, "leaveDays", Number(e.target.value))} /></td>
+                  <td className="py-2 pr-3"><input disabled={disabled} type="number" min="0" className={inputCls + " w-24"} value={md.allowances} onChange={e => setMonthField(emp.id, selectedMonth, "allowances", Number(e.target.value))} /></td>
+                  <td className="py-2 pr-3"><input disabled={disabled} type="number" min="0" className={inputCls + " w-24"} value={md.advance} onChange={e => setMonthField(emp.id, selectedMonth, "advance", Number(e.target.value))} /></td>
+                  <td className="py-2 pr-3"><input disabled={disabled} type="number" min="0" className={inputCls + " w-24"} value={md.otherDed} onChange={e => setMonthField(emp.id, selectedMonth, "otherDed", Number(e.target.value))} /></td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
+function PayrollTab({ employees, selectedMonth, setSelectedMonth, monthRows, employerSummary }) {
+  return (
+    <div className="space-y-5">
+      <Card title="Monthly Payroll Calculator" subtitle="Standardized 30-day month for a consistent daily rate.">
+        <div className="mb-4"><MonthSelector selectedMonth={selectedMonth} setSelectedMonth={setSelectedMonth} /></div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-xs uppercase tracking-wide text-black/40 border-b border-black/10">
+              <th className="py-2 pr-3">Employee</th><th className="py-2 pr-3">Gross</th><th className="py-2 pr-3">NSSF</th><th className="py-2 pr-3">SHIF</th>
+              <th className="py-2 pr-3">AHL</th><th className="py-2 pr-3">PAYE</th><th className="py-2 pr-3">Advance</th><th className="py-2 pr-3">Other</th>
+              <th className="py-2 pr-3">Net Pay</th><th className="py-2 pr-3">1/3 Rule</th>
+            </tr></thead>
+            <tbody>
+              {monthRows.map(({ emp, payroll }) => (
+                <tr key={emp.id} className="border-b border-black/5">
+                  <td className="py-2 pr-3 font-medium">{emp.name}</td>
+                  {payroll ? (<>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.gross)}</td>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.nssf.total)}</td>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.shif)}</td>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.ahl)}</td>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.paye)}</td>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.advance)}</td>
+                    <td className="py-2 pr-3 tabular-nums">{fmtKES(payroll.otherDed)}</td>
+                    <td className="py-2 pr-3 tabular-nums font-semibold text-emerald-700">{fmtKES(payroll.net)}</td>
+                    <td className="py-2 pr-3"><span className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${payroll.thirdRuleOk ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"}`}>{payroll.thirdRuleOk ? "OK" : "BREACH"}</span></td>
+                  </>) : <td colSpan={9} className="py-2 pr-3 text-black/40 italic">Not employed in {MONTH_FULL[selectedMonth]}</td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+      <Card title="Employer Statutory Cost Summary" subtitle={`In addition to gross salaries, for ${MONTH_FULL[selectedMonth]} ${YEAR}`}>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <SummaryStat label="Total Gross Salaries" value={fmtKES(employerSummary.gross)} />
+          <SummaryStat label="Employer NSSF (1:1)" value={fmtKES(employerSummary.nssf)} />
+          <SummaryStat label="Employer AHL (1.5%)" value={fmtKES(employerSummary.ahl)} />
+          <SummaryStat label="NITA (KES 50/emp)" value={fmtKES(employerSummary.nita)} />
+        </div>
+        <div className="mt-4 pt-4 border-t border-black/5 flex items-center justify-between">
+          <span className="font-semibold text-[#0F2A44]">Total Employer Statutory Cost</span>
+          <span className="font-bold text-lg text-[#0F2A44]">{fmtKES(employerSummary.total)}</span>
+        </div>
+        <p className="mt-3 text-xs text-black/40">WIBA insurance (premium-based) and SHIF (no employer-matched portion) are not included above.</p>
+      </Card>
+    </div>
+  );
+}
+function SummaryStat({ label, value }) { return <div className="bg-[#F4F6F8] rounded-md px-4 py-3"><div className="text-xs text-black/50">{label}</div><div className="font-semibold text-[#0F2A44] mt-0.5">{value}</div></div>; }
+
+function PayslipTab({ employees, payslipEmpId, setPayslipEmpId, payslipMonth, setPayslipMonth, getMonthData }) {
+  const emp = employees.find(e => e.id === payslipEmpId);
+  const payroll = emp ? computeMonthPayroll(emp, payslipMonth, getMonthData(emp.id, payslipMonth)) : null;
+  const absenceDeduction = payroll ? (emp.basic / RATES.FULL_MONTH_DAYS) * ((payroll.fullWD - payroll.activeWD) + payroll.absentDays) : 0;
+  return (
+    <div className="grid md:grid-cols-3 gap-5">
+      <Card title="Select" className="md:col-span-1 h-fit">
+        <div className="space-y-4">
+          <Field label="Employee"><select className={inputCls} value={payslipEmpId} onChange={e => setPayslipEmpId(Number(e.target.value))}>{employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select></Field>
+          <Field label="Month"><MonthSelector selectedMonth={payslipMonth} setSelectedMonth={setPayslipMonth} /></Field>
+        </div>
+      </Card>
+      <Card className="md:col-span-2">
+        {!emp ? <p className="text-black/40">Select an employee.</p> : (
+          <div>
+            <div className="flex items-center justify-between mb-4">
+              <div><div className="font-bold text-lg text-[#0F2A44]">STERLING CO. LTD</div><div className="text-xs text-[#C9A227] font-semibold tracking-wide">OFFICIAL PAYSLIP — {MONTH_FULL[payslipMonth]} {YEAR}</div></div>
+              <StatusBadge emp={emp} />
+            </div>
+            <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm mb-5 pb-5 border-b border-black/10">
+              <div><span className="text-black/50">Name:</span> <span className="font-medium">{emp.name}</span></div>
+              <div><span className="text-black/50">Payroll No.:</span> <span className="font-medium">{emp.payrollNo}</span></div>
+              <div><span className="text-black/50">Designation:</span> <span className="font-medium">{emp.designation || "—"}</span></div>
+              <div><span className="text-black/50">KRA PIN:</span> <span className="font-medium">{emp.pin || "—"}</span></div>
+            </div>
+            {!payroll ? <p className="text-black/40 italic py-6">Not employed in {MONTH_FULL[payslipMonth]}.</p> : (<>
+              <div className="bg-[#0F2A44] text-white rounded-md px-4 py-3 mb-5 flex items-center justify-between"><span className="font-medium">GROSS SALARY</span><span className="font-bold text-lg">{fmtKES(payroll.gross)}</span></div>
+              <div className="grid grid-cols-2 gap-x-8 gap-y-2 text-sm mb-5">
+                <div>
+                  <div className="text-xs uppercase tracking-wide text-black/40 mb-2">Earnings</div>
+                  <Row label="Basic Salary" value={fmtKES(emp.basic)} />
+                  <Row label="Allowances" value={fmtKES(payroll.allowances)} />
+                  <Row label="Absent Days Deduction" value={fmtKES(-absenceDeduction)} />
+                </div>
+                <div>
+                  <div className="text-xs uppercase tracking-wide text-black/40 mb-2">Deductions</div>
+                  <Row label="NSSF (Tier I + II)" value={fmtKES(payroll.nssf.total)} />
+                  <Row label="SHIF (2.75%)" value={fmtKES(payroll.shif)} />
+                  <Row label="Housing Levy AHL (1.5%)" value={fmtKES(payroll.ahl)} />
+                  <Row label="PAYE" value={fmtKES(payroll.paye)} />
+                  <Row label="Salary Advance" value={fmtKES(payroll.advance)} />
+                  <Row label="Other Deductions" value={fmtKES(payroll.otherDed)} />
+                </div>
+              </div>
+              <div className="bg-[#C9A227] text-white rounded-md px-4 py-3 flex items-center justify-between mb-4"><span className="font-semibold">NET SALARY (TAKE-HOME PAY)</span><span className="font-bold text-lg">{fmtKES(payroll.net)}</span></div>
+              <div className="text-xs text-black/40">1/3 Rule Compliance: {payroll.thirdRuleOk ? "OK" : "BREACH"}</div>
+            </>)}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+function Row({ label, value }) { return <div className="flex items-center justify-between py-1 text-sm"><span className="text-black/60">{label}</span><span className="tabular-nums">{value}</span></div>; }
+
+function SettlementTab({ employees, settlementEmpId, setSettlementEmpId, settlementEmp, exitDate, setExitDate, advanceOut, setAdvanceOut, otherOut, setOtherOut, settlement, leaveTotals }) {
+  const lv = settlementEmp ? leaveTotals(settlementEmp) : null;
+  return (
+    <div className="grid md:grid-cols-3 gap-5">
+      <Card title="Settlement Inputs" className="md:col-span-1 h-fit">
+        <div className="space-y-4">
+          <Field label="Employee"><select className={inputCls} value={settlementEmpId} onChange={e => setSettlementEmpId(Number(e.target.value))}>{employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select></Field>
+          <Field label="Exit Date (blank = use Date Left)"><input type="date" className={inputCls} value={exitDate} onChange={e => setExitDate(e.target.value)} /></Field>
+          <Field label="Outstanding Salary Advance"><input type="number" className={inputCls} value={advanceOut} onChange={e => setAdvanceOut(Number(e.target.value))} /></Field>
+          <Field label="Other Outstanding Deductions"><input type="number" className={inputCls} value={otherOut} onChange={e => setOtherOut(Number(e.target.value))} /></Field>
+          {lv && <div className="text-xs text-black/50 pt-2 border-t border-black/10">Leave balance as of today: <span className="font-medium text-black/70">{lv.balance.toFixed(2)} days</span></div>}
+        </div>
+      </Card>
+      <Card title="Final Due Settlement" className="md:col-span-2">
+        <p className="text-xs text-black/50 mb-4 leading-relaxed">Pro-rated salary for days worked in the exit month plus payout (or clawback) for unused leave, less statutory deductions and outstanding advances. There is no overtime pay at this company. This does <span className="font-medium">not</span> include notice pay, severance/redundancy pay, or gratuity — verify those with HR/legal counsel before final payment.</p>
+        {!settlement ? <p className="text-black/40 italic">Select an employee and set an exit date (or set their Date Left in Employees).</p> : (
+          <div className="space-y-1 text-sm">
+            <Row label="Effective Exit Date" value={fmtDate(settlement.effExit)} />
+            <Row label="Daily Rate (Basic ÷ 30)" value={fmtKES(settlement.dailyRate)} />
+            <Row label="Days Worked in Exit Month" value={settlement.daysWorked.toFixed(2)} />
+            <div className="h-px bg-black/10 my-2" />
+            <Row label="Salary for Days Worked" value={fmtKES(settlement.salaryForDaysWorked)} />
+            <Row label={`Unused Leave Payout (${settlement.leaveBalance.toFixed(2)} days)`} value={fmtKES(settlement.leavePayout)} />
+            <div className="flex items-center justify-between py-2 font-semibold text-[#0F2A44]"><span>GROSS FINAL PAY</span><span>{fmtKES(settlement.grossFinal)}</span></div>
+            <div className="h-px bg-black/10 my-2" />
+            <Row label="NSSF" value={fmtKES(settlement.nssf.total)} />
+            <Row label="SHIF" value={fmtKES(settlement.shif)} />
+            <Row label="AHL" value={fmtKES(settlement.ahl)} />
+            <Row label="PAYE" value={fmtKES(settlement.paye)} />
+            <Row label="Outstanding Advance" value={fmtKES(advanceOut)} />
+            <Row label="Other Outstanding Deductions" value={fmtKES(otherOut)} />
+            <div className="bg-[#C9A227] text-white rounded-md px-4 py-3 flex items-center justify-between mt-3"><span className="font-semibold">NET FINAL SETTLEMENT DUE</span><span className="font-bold text-lg">{fmtKES(settlement.net)}</span></div>
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<PayrollApp />);
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("service-worker.js").catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
